@@ -467,8 +467,4 @@ def browser_call(tool_name:str,arguments:dict[str,Any]|None=None,alias:str|None=
     return result
 
 
-# Local Sonoryx semantic facade. Read-only and backed by canonical sources.
-from .control_tools import register_control_tools
-register_control_tools(mcp, audit)
-
 if __name__=='__main__':mcp.run()
