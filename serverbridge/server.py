@@ -336,7 +336,7 @@ if EXEC_ENABLED:
           'stdout_truncated':st,'stderr_truncated':et}
 
 def _playwright_mcp_request(payload:dict[str,Any])->dict[str,Any]:
-    proc=subprocess.run(['/usr/local/bin/pw-mcp-call'],input=json.dumps(payload),text=True,capture_output=True,timeout=90,check=False)
+    proc=subprocess.run(['/opt/operations-mcp/.venv/bin/python',str(Path(__file__).with_name('playwright_route.py'))],input=json.dumps(payload),text=True,capture_output=True,timeout=90,check=False)
     if proc.returncode!=0:
         raise RuntimeError((proc.stderr or proc.stdout or f'pw-mcp-call exit {proc.returncode}')[:4000])
     try:return json.loads(proc.stdout)
@@ -430,16 +430,34 @@ def browser_focus_tab(alias:str)->dict[str,Any]:
     with _browser_mutation_guard('focus:'+alias):
         result=_tab_registry_call('activate',alias)
     audit('browser_focus_tab',alias)
-    return result
+    return {**result,'cdp_activated':True,'playwright_bound':False,'next_step':'Use browser_call with alias for same-session target verification.'}
 
 @mcp.tool()
-def browser_call(tool_name:str,arguments:dict[str,Any]|None=None)->dict[str,Any]:
-    """Call one browser_* tool against the persistent authorized Chrome session used by browser.sonoryx.store."""
+def browser_call(tool_name:str,arguments:dict[str,Any]|None=None,alias:str|None=None)->dict[str,Any]:
+    """Call a browser tool. An optional alias selects and verifies the target in the same MCP session. Ambiguous or absent targets fail closed."""
     if not isinstance(tool_name,str) or not re.fullmatch(r'browser_[A-Za-z0-9_]{1,80}',tool_name):
         raise ValueError('tool_name must be a browser_* Playwright MCP tool')
     if tool_name=='browser_close':
         raise ValueError('browser_close is disabled to preserve the persistent browser session')
     read_only=_browser_tool_read_only(tool_name)
+    if alias is not None:
+        if not isinstance(alias,str) or not re.fullmatch(r'[A-Za-z0-9_.#-]{1,80}',alias):
+            raise ValueError('invalid tab alias')
+        if tool_name=='browser_tabs':
+            raise ValueError('targeted tab management is not supported')
+        with _browser_mutation_guard('target:'+alias+':'+tool_name):
+            tabs=_tab_registry_call('list').get('tabs',[])
+            matches=[tab for tab in tabs if tab.get('alias')==alias]
+            if len(matches)!=1:
+                raise RuntimeError('CDP_TARGET_ABSENT_OR_AMBIGUOUS')
+            target=matches[0]
+            url=target.get('url')
+            target_id=target.get('target_id')
+            if not isinstance(url,str) or not url or not isinstance(target_id,str) or not target_id or sum(tab.get('url')==url for tab in tabs)!=1:
+                raise RuntimeError('CDP_TARGET_ABSENT_OR_AMBIGUOUS')
+            result=_playwright_mcp_request({'tool':tool_name,'arguments':arguments or {},'target':{'url':url,'target_id':target_id}})
+        audit('browser_call',tool_name,details={'argument_keys':sorted((arguments or {}).keys()),'read_only':read_only,'alias':alias,'targeted':True})
+        return result
     if read_only:
         result=_playwright_mcp_request({'tool':tool_name,'arguments':arguments or {}})
     else:
@@ -448,5 +466,9 @@ def browser_call(tool_name:str,arguments:dict[str,Any]|None=None)->dict[str,Any]
     audit('browser_call',tool_name,details={'argument_keys':sorted((arguments or {}).keys()),'read_only':read_only})
     return result
 
+
+# Local Sonoryx semantic facade. Read-only and backed by canonical sources.
+from .control_tools import register_control_tools
+register_control_tools(mcp, audit)
 
 if __name__=='__main__':mcp.run()
