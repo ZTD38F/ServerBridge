@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import unittest
+from unittest.mock import patch
 
 from serverbridge.playwright_route import route_call
 
@@ -108,6 +110,82 @@ class RoutingTests(unittest.TestCase):
         session = Session([self.ok])
         self.assertEqual(self.run_route(session, request={"tool":"browser_snapshot","arguments":{}}), self.ok)
         self.assertEqual(session.calls, [("browser_snapshot", {})])
+
+
+class TabCapacityTests(unittest.TestCase):
+    def run_new(self, session, registry, url="https://example.test/new", context=None):
+        args = {"action": "new", "url": url}
+        if context is not None:
+            args["isolatedContext"] = context
+        with patch.dict(os.environ, {"SERVERBRIDGE_BROWSER_MAX_TABS": "20"}):
+            return asyncio.run(
+                route_call(
+                    session,
+                    {"tool": "browser_tabs", "arguments": args},
+                    read_registry=lambda: registry,
+                )
+            )
+
+    def test_unique_existing_url_requires_reuse(self):
+        session = Session([])
+        registry = [{"url": "https://example.test/new", "alias": "existing"}]
+        with self.assertRaisesRegex(RuntimeError, "REUSE_REQUIRED.*existing"):
+            self.run_new(session, registry)
+        self.assertEqual(session.calls, [])
+
+    def test_ambiguous_duplicate_rejected(self):
+        session = Session([])
+        registry = [{"url": "https://example.test/new"}] * 2
+        with self.assertRaisesRegex(RuntimeError, "DUPLICATE_AMBIGUOUS"):
+            self.run_new(session, registry)
+        self.assertEqual(session.calls, [])
+
+    def test_global_capacity_not_mcp_subset(self):
+        session = Session([])
+        registry = [{"url": f"https://example.test/{n}"} for n in range(24)]
+        with self.assertRaisesRegex(RuntimeError, "CAPACITY_REACHED: count=24 limit=20"):
+            self.run_new(session, registry)
+        self.assertEqual(session.calls, [])
+
+    def test_new_unique_tab_below_capacity(self):
+        session = Session([RoutingTests.ok])
+        self.assertEqual(self.run_new(session, []), RoutingTests.ok)
+        self.assertEqual(session.calls[0][0], "browser_tabs")
+
+    def test_explicit_isolated_context_keeps_separation(self):
+        session = Session([RoutingTests.ok])
+        registry = [{"url": "https://example.test/new"}]
+        self.assertEqual(self.run_new(session, registry, context="isolated"), RoutingTests.ok)
+
+    def test_isolated_context_still_obeys_capacity(self):
+        session = Session([])
+        registry = [{"url": f"https://example.test/{n}"} for n in range(20)]
+        with self.assertRaisesRegex(RuntimeError, "CAPACITY_REACHED"):
+            self.run_new(session, registry, context="isolated")
+        self.assertEqual(session.calls, [])
+
+    def test_registry_failure_prevents_creation(self):
+        session = Session([])
+        def unavailable():
+            raise RuntimeError("CDP_REGISTRY_UNAVAILABLE")
+        with self.assertRaisesRegex(RuntimeError, "REGISTRY_UNAVAILABLE"):
+            asyncio.run(route_call(
+                session,
+                {"tool": "browser_tabs", "arguments": {"action": "new"}},
+                read_registry=unavailable,
+            ))
+        self.assertEqual(session.calls, [])
+
+    def test_invalid_capacity_prevents_creation(self):
+        session = Session([])
+        with patch.dict(os.environ, {"SERVERBRIDGE_BROWSER_MAX_TABS": "0"}):
+            with self.assertRaisesRegex(RuntimeError, "LIMIT_INVALID"):
+                asyncio.run(route_call(
+                    session,
+                    {"tool": "browser_tabs", "arguments": {"action": "new"}},
+                    read_registry=lambda: [],
+                ))
+        self.assertEqual(session.calls, [])
 
 
 if __name__ == "__main__":
